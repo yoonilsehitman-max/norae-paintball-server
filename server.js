@@ -1,192 +1,142 @@
-/* Norae Paintball - 멀티플레이 중계 서버 (relay)
+/* Norae Paintball - 멀티플레이 서버 v2 (게임 내장 넷코드 프로토콜에 정확히 맞춤)
  * (c) 2026 Jeongyeon Entertainment Co., Ltd. - norae.ai
  *
- * 역할: 방 생성/입장, 방장이 맵·최대인원 설정, 팀 선택(수동/랜덤),
- *       10초 미선택 시 랜덤 자동배정, 빈자리 봇 충원 신호, 실시간 상태 중계.
- * 게임 자체(3D·사격)는 각 브라우저가 돌리고, 서버는 "누가 어디서 무엇을 했나"만 주고받습니다.
- * 봇은 '방장' 브라우저가 돌리고(기존 봇 AI 재사용), 서버는 그 상태를 그대로 전달합니다.
+ * 게임(PAINT_HTML)의 NET 객체가 쓰는 op 프로토콜을 그대로 중계한다.
+ *  - 제어 op: create / join / team / list / leave / go / next  → 서버가 처리
+ *  - 그 외 인게임 op(st,bs,shot,hit,spawn,out,nade,spray,look,grab,take,drop,door,elev,trap,buy,civ,end)
+ *    → 방의 "다른 모든" 클라이언트에게 그대로 중계 (방장 권한 기반)
  *
- * 환경변수 PORT (호스팅이 자동 주입). 로컬 기본 8080.
+ * 핵심: 서버가 팀(0/1)·닉네임·공유 seed를 배정 → 모두가 같은 맵/봇/시작위치.
+ * 로그인 티켓 불필요(Render 무료 데모용). 환경변수 PORT 자동 주입.
  */
 'use strict';
 const http = require('http');
+const fs = require('fs');
+const path = require('path');
 const { WebSocketServer } = require('ws');
-
 const PORT = process.env.PORT || 8080;
-const TICK_MS = 50;          // 상태 브로드캐스트 20Hz (묶어 보내기)
-const PICK_TIMEOUT_MS = 10000; // 팀 10초 미선택 시 랜덤
-const MAPS = ['forest', 'cabins', 'ruins']; // 방장이 고르는 맵(게임과 맞춰 조정)
+
+// 난독화 게임 HTML을 메모리에 로드(같은 출처에서 서빙 → WebSocket 차단 없이 멀티 가능)
+let GAME_HTML = '';
+try { GAME_HTML = fs.readFileSync(path.join(__dirname, 'public', 'index.html')); } catch (e) {}
 
 const server = http.createServer((req, res) => {
-  // 헬스체크 / 깨우기용
+  const url = (req.url || '/').split('?')[0];
+  if (url === '/' || url === '/index.html' || url === '/play') {
+    if (GAME_HTML && GAME_HTML.length) {
+      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-cache' });
+      return res.end(GAME_HTML);
+    }
+  }
+  if (url === '/health') { res.writeHead(200, { 'Content-Type': 'text/plain' }); return res.end('OK\n'); }
   res.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8' });
-  res.end('Norae Paintball server OK\n');
+  res.end('Norae Paintball server v2 OK\n');   // 헬스체크 / 깨우기
 });
 const wss = new WebSocketServer({ server });
 
-/** rooms: code -> room */
-const rooms = new Map();
+const rooms = new Map();               // code -> room
+const CONTROL = new Set(['create', 'join', 'team', 'list', 'leave', 'go', 'next']);
 
-function roomCode() {
-  let c;
-  do { c = Math.random().toString(36).slice(2, 6).toUpperCase(); } while (rooms.has(c));
-  return c;
+function code4() { let c; do { c = Math.random().toString(36).slice(2, 6).toUpperCase(); } while (rooms.has(c)); return c; }
+function send(ws, obj) { if (ws && ws.readyState === 1) ws.send(JSON.stringify(obj)); }
+function nickOf(slot) { return slot === 0 ? 'Host' : 'Player ' + (slot + 1); }
+
+function assignTeams(room) {
+  // slot 순서대로: 명시 팀(0/1)은 존중, 'r'/미정은 작은 팀으로 밸런스
+  const list = room.order.map(ws => room.players.get(ws)).filter(Boolean).sort((a, b) => a.slot - b.slot);
+  const cnt = [0, 0];
+  for (const p of list) if (p.want === 0 || p.want === 1) { p.team = p.want; cnt[p.team]++; }
+  for (const p of list) if (p.team !== 0 && p.team !== 1) { const t = cnt[0] <= cnt[1] ? 0 : 1; p.team = t; cnt[t]++; }
 }
-function send(ws, type, data) {
-  if (ws && ws.readyState === 1) ws.send(JSON.stringify({ t: type, d: data || {} }));
+function rosterArr(room) {
+  return room.order.map(ws => room.players.get(ws)).filter(Boolean)
+    .sort((a, b) => a.slot - b.slot)
+    .map(p => ({ slot: p.slot, team: p.team, nick: p.nick, want: p.want }));
 }
-function roster(room) {
-  return [...room.players.values()].map(p => ({
-    id: p.id, name: p.name, team: p.team, host: p.id === room.hostId, bot: false
-  }));
-}
-function counts(room) {
-  let a = 0, b = 0;
-  for (const p of room.players.values()) { if (p.team === 'A') a++; else if (p.team === 'B') b++; }
-  return { A: a, B: b };
-}
-function autoTeam(room) {
-  const c = counts(room);
-  if (c.A < c.B) return 'A';
-  if (c.B < c.A) return 'B';
-  return Math.random() < 0.5 ? 'A' : 'B';
-}
-function broadcastLobby(room) {
-  const payload = {
-    code: room.code, map: room.map, max: room.max,
-    hostId: room.hostId, started: room.started, roster: roster(room)
-  };
-  for (const p of room.players.values()) send(p.ws, 'lobby', payload);
+function sendRoster(room) {
+  assignTeams(room);
+  const arr = rosterArr(room);
+  for (const ws of room.order) {
+    const me = room.players.get(ws); if (!me) continue;
+    send(ws, { op: 'roster', code: room.code, you: me.slot, players: arr });
+  }
 }
 
 wss.on('connection', (ws) => {
-  ws.id = Math.random().toString(36).slice(2, 10);
   ws.room = null;
-  ws.pickTimer = null;
-
   ws.on('message', (raw) => {
     let m; try { m = JSON.parse(raw); } catch { return; }
-    const { t, d } = m || {};
-    if (t === 'create') return onCreate(ws, d);
-    if (t === 'join')   return onJoin(ws, d);
-    if (t === 'config') return onConfig(ws, d);   // 방장: 맵·최대인원
-    if (t === 'team')   return onTeam(ws, d);      // 팀 선택(A/B/random)
-    if (t === 'start')  return onStart(ws, d);     // 방장: 경기 시작
-    if (t === 'state')  return onState(ws, d);     // 인게임 상태(본인/봇)
-    if (t === 'event')  return onEvent(ws, d);     // 발사·피격 등 즉시 이벤트
+    if (!m || !m.op) return;
+    switch (m.op) {
+      case 'create': return onCreate(ws, m);
+      case 'join':   return onJoin(ws, m);
+      case 'team':   return onTeam(ws, m);
+      case 'list':   return onList(ws, m);
+      case 'leave':  return onLeave(ws);
+      case 'go':     return onGo(ws, m, false);
+      case 'next':   return onGo(ws, m, true);
+      default:       return onRelay(ws, m);
+    }
   });
-
   ws.on('close', () => onLeave(ws));
 });
 
-function onCreate(ws, d) {
-  const code = roomCode();
-  const room = {
-    code, hostId: ws.id, map: (d && d.map) || MAPS[0],
-    max: Math.min(Math.max((d && d.max) || 10, 2), 30),
-    started: false, players: new Map(), tick: null
-  };
-  rooms.set(code, room);
-  joinRoom(ws, room, (d && d.name) || '방장');
-  send(ws, 'created', { code });
+function addPlayer(ws, room, want) {
+  const slot = room.order.length;
+  const p = { ws, slot, want: want === 'r' ? 'r' : (want === 0 || want === 1 ? want : 'r'), team: -1, nick: nickOf(slot) };
+  room.players.set(ws, p); room.order.push(ws); ws.room = room;
+  return p;
 }
-function onJoin(ws, d) {
-  const room = rooms.get((d && d.code || '').toUpperCase());
-  if (!room) return send(ws, 'error', { msg: '방을 찾을 수 없어요' });
-  if (room.started) return send(ws, 'error', { msg: '이미 시작된 방이에요' });
-  if (room.players.size >= room.max) return send(ws, 'error', { msg: '방이 가득 찼어요' });
-  joinRoom(ws, room, (d && d.name) || '플레이어');
+function onCreate(ws, m) {
+  if (ws.room) onLeave(ws);
+  const room = { code: code4(), started: false, players: new Map(), order: [] };
+  rooms.set(room.code, room);
+  addPlayer(ws, room, m.want);
+  sendRoster(room);
 }
-function joinRoom(ws, room, name) {
-  const p = { id: ws.id, name: String(name).slice(0, 16), team: null, ws };
-  room.players.set(ws.id, p);
-  ws.room = room;
-  // 10초 내 팀 미선택 → 랜덤 자동배정
-  ws.pickTimer = setTimeout(() => {
-    if (p.team == null) { p.team = autoTeam(room); broadcastLobby(room); }
-  }, PICK_TIMEOUT_MS);
-  broadcastLobby(room);
+function onJoin(ws, m) {
+  const room = rooms.get(String(m.code || '').toUpperCase());
+  if (!room) return send(ws, { op: 'joinfail', msg: 'Room not found' });
+  if (room.started) return send(ws, { op: 'joinfail', msg: 'Match already started' });
+  if (ws.room) onLeave(ws);
+  addPlayer(ws, room, m.want);
+  sendRoster(room);
 }
-function onConfig(ws, d) {
-  const room = ws.room; if (!room || room.hostId !== ws.id || room.started) return;
-  if (d && d.map && MAPS.includes(d.map)) room.map = d.map;
-  if (d && d.max) room.max = Math.min(Math.max(d.max, 2), 30);
-  broadcastLobby(room);
-}
-function onTeam(ws, d) {
+function onTeam(ws, m) {
   const room = ws.room; if (!room || room.started) return;
-  const p = room.players.get(ws.id); if (!p) return;
-  let team = d && d.team;
-  if (team === 'random' || (team !== 'A' && team !== 'B')) team = autoTeam(room);
-  p.team = team;
-  if (ws.pickTimer) { clearTimeout(ws.pickTimer); ws.pickTimer = null; }
-  broadcastLobby(room);
+  const p = room.players.get(ws); if (!p) return;
+  p.want = m.team === 'r' ? 'r' : (m.team === 0 || m.team === 1 ? m.team : 'r');
+  sendRoster(room);
 }
-function onStart(ws) {
-  const room = ws.room; if (!room || room.hostId !== ws.id || room.started) return;
-  // 남은 미선택자 랜덤 배정
-  for (const p of room.players.values()) if (p.team == null) p.team = autoTeam(room);
-  // 빈자리 봇 충원 (양팀 밸런스 맞춰 max까지)
-  const bots = [];
-  let need = room.max - room.players.size;
-  while (need-- > 0) {
-    const c = counts(room);
-    const team = c.A <= c.B ? 'A' : 'B';
-    const id = 'bot_' + Math.random().toString(36).slice(2, 8);
-    bots.push({ id, team });
-    // 봇은 방장이 소유(돌림). 카운트만 맞추려 임시 반영.
-    room.players.set(id, { id, name: 'BOT', team, ws: null, bot: true });
-  }
+function onList(ws) {
+  // 간단 응답(데모): 공개 방 목록 대신 안내만. 게임은 코드로 입장.
+  send(ws, { op: 'note', msg: '' });
+}
+function onGo(ws, m, isNext) {
+  const room = ws.room; if (!room) return;
+  const p = room.players.get(ws); if (!p || p.slot !== 0) return;   // 방장만 시작
+  assignTeams(room);
   room.started = true;
-  const full = roster(room).map(r => ({ ...r })); // 사람
-  const roleList = [...room.players.values()].map(p => ({ id: p.id, name: p.name, team: p.team, bot: !!p.bot, host: p.id === room.hostId }));
-  // 방장에게: 네가 돌릴 봇 목록
-  send(room.players.get(room.hostId).ws, 'bots', { bots });
-  for (const p of room.players.values()) if (p.ws) send(p.ws, 'start', { map: room.map, you: p.id, roster: roleList });
-  startTick(room);
+  const seed = (Math.random() * 2147483647) | 0;
+  const players = room.order.map(w => room.players.get(w)).filter(Boolean)
+    .sort((a, b) => a.slot - b.slot).map(q => ({ slot: q.slot, team: q.team, nick: q.nick }));
+  const msg = { op: isNext ? 'next' : 'go', mins: m.mins, lv: m.lv, fill: m.fill, bots: m.bots, map: m.map, seed, players };
+  for (const w of room.order) send(w, msg);
 }
-function startTick(room) {
-  if (room.tick) return;
-  room.tick = setInterval(() => {
-    // 모아둔 상태를 한 번에 전송 (묶어 보내기)
-    const states = room._states || {};
-    room._states = {};
-    if (Object.keys(states).length) {
-      const msg = JSON.stringify({ t: 'states', d: states });
-      for (const p of room.players.values()) if (p.ws && p.ws.readyState === 1) p.ws.send(msg);
-    }
-  }, TICK_MS);
-}
-function onState(ws, d) {
-  const room = ws.room; if (!room || !room.started) return;
-  // d: { [entityId]: {x,y,z,ry,anim,...} }  (본인 + 방장이면 봇들)
-  room._states = room._states || {};
-  if (d && typeof d === 'object') Object.assign(room._states, d);
-}
-function onEvent(ws, d) {
-  const room = ws.room; if (!room || !room.started) return;
-  // 발사·피격 등은 즉시 중계(지연 민감)
-  const msg = JSON.stringify({ t: 'event', d });
-  for (const p of room.players.values()) if (p.ws && p.ws !== ws && p.ws.readyState === 1) p.ws.send(msg);
+function onRelay(ws, m) {
+  const room = ws.room; if (!room) return;
+  const data = JSON.stringify(m);
+  for (const w of room.order) if (w !== ws && w.readyState === 1) w.send(data);
 }
 function onLeave(ws) {
-  if (ws.pickTimer) clearTimeout(ws.pickTimer);
   const room = ws.room; if (!room) return;
-  room.players.delete(ws.id);
-  // 방장이 나가면 다음 사람에게 위임, 아무도 없으면 방 제거
-  if (ws.id === room.hostId) {
-    const next = [...room.players.values()].find(p => p.ws);
-    if (next) { room.hostId = next.id; }
-  }
-  const humans = [...room.players.values()].filter(p => p.ws);
-  if (humans.length === 0) {
-    if (room.tick) clearInterval(room.tick);
-    rooms.delete(room.code);
-    return;
-  }
-  // 퇴장 알림
-  for (const p of room.players.values()) if (p.ws) send(p.ws, 'left', { id: ws.id, hostId: room.hostId });
-  broadcastLobby(room);
+  const p = room.players.get(ws); const slot = p ? p.slot : -1;
+  room.players.delete(ws);
+  const idx = room.order.indexOf(ws); if (idx >= 0) room.order.splice(idx, 1);
+  ws.room = null;
+  if (room.order.length === 0) { rooms.delete(room.code); return; }
+  for (const w of room.order) send(w, { op: 'left', slot });
+  if (!room.started) sendRoster(room);
 }
 
-server.listen(PORT, () => console.log('Norae Paintball server on :' + PORT));
+server.listen(PORT, () => console.log('Norae Paintball server v2 on :' + PORT));

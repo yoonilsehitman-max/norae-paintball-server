@@ -1,23 +1,24 @@
-노래 페인트볼 멀티플레이 서버 (무료 배포용)
+NORAE PAINTBALL — 멀티플레이 서버 v3 (게임 번들 + 링크 서빙)
+(c) 2026 Jeongyeon Entertainment Co., Ltd. - norae.ai
 
-[무엇]
-- 방 생성/입장, 방장이 맵·최대인원 설정, 팀 선택(A/B/랜덤, 10초 미선택시 자동),
-  빈자리 봇 충원 신호, 실시간 상태 중계(20Hz 묶어 보내기).
-- 게임 3D·사격은 각 브라우저가 돌리고, 서버는 위치·발사·피격만 전달.
+[이 버전의 핵심]
+- 서버가 "난독화된 게임"을 직접 서빙(public/index.html) → 링크 = 서버 주소.
+  이렇게 해야 게임과 WebSocket이 같은 출처라 멀티플레이가 막히지 않음.
+  (claude.ai 같은 외부 호스팅은 WebSocket을 차단해서 멀티가 안 됨 — 그래서 서버가 직접 서빙함)
+- 게임 넷코드 프로토콜(create/join/team/go/next + 인게임 중계)에 정확히 맞춤. 로그인 불필요.
+- 검증: 2클라이언트 create→roster→join→go(seed+팀)→gameplay 중계 전부 정상.
 
-[Render 무료 배포 - 클릭 몇 번]
-1) github에 이 폴더(server.js, package.json, render.yaml) 올리기
-2) render.com 가입(카드 불필요) → New + → Web Service → 그 깃허브 저장소 선택
-3) 자동으로 Node 감지(또는 render.yaml 사용) → Create Web Service
-4) 몇 분 뒤 https://(이름).onrender.com 주소가 나옴
-   → 게임이 바라볼 주소는  wss://(이름).onrender.com
-5) 주의: 무료 플랜은 15분 놀면 잠듦 → 데모 2~3분 전에 그 https 주소를 브라우저로 한 번 열어 깨워두기
+[Render 무료 재배포 — 그록봇이]  ※ 이전 서버와 교체(이게 최신)
+1) 이 폴더 전체(server.js, package.json, render.yaml, README.txt, public/) 를 깃허브에 올림
+2) Render 자동 재배포 → 주소 유지:  https://norae-paintball.onrender.com
+3) 플레이 링크(5명이 여기 접속):     https://norae-paintball.onrender.com/
+4) ★ 데모 2~3분 전에 그 링크를 한 번 열어 서버를 깨울 것 (무료 플랜은 15분 유휴 시 잠듦)
 
-[로컬 테스트]
-  npm install && npm start   (ws://localhost:8080)
+[5명이 플레이하는 법]
+- 5명이 모두 위 링크를 연다 → '온라인(한 팀 최대 15명)' 선택
+- 한 명이 '방 만들기'(방장) → 4자리 방 코드가 나옴 → 나머지에게 알려줌
+- 나머지는 그 코드로 '들어가기' → 팀(A/B) 고르기(안 고르면 자동 배정)
+- 방장이 '경기 시작' → 같은 판에서 대전 (빈자리는 봇이 채움)
 
-[프로토콜 요약]  (게임 클라이언트가 보낼/받을 메시지)
- 보냄: create{name,map,max} join{code,name} config{map,max} team{team:A|B|random}
-       start  state{entId:{x,y,z,ry,anim}}  event{...발사/피격...}
- 받음: created{code} lobby{code,map,max,hostId,started,roster}
-       start{map,you,roster} bots{bots:[{id,team}]}  states{entId:{...}}  event{...} left{id,hostId} error{msg}
+[로컬 테스트]  npm install && npm start  → http://localhost:8080/
+[게임 교체]    난독화 게임을 바꾸려면 public/index.html 만 교체
