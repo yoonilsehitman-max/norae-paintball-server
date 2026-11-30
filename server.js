@@ -37,7 +37,7 @@ const wss = new WebSocketServer({ server });
 const rooms = new Map();               // code -> room
 const CONTROL = new Set(['create', 'join', 'team', 'list', 'leave', 'go', 'next']);
 
-function code4() { let c; do { c = Math.random().toString(36).slice(2, 6).toUpperCase(); } while (rooms.has(c)); return c; }
+function code4() { let c; do { c = String(1000 + Math.floor(Math.random() * 9000)); } while (rooms.has(c)); return c; }  // 게임 입력칸이 4자리 숫자
 function send(ws, obj) { if (ws && ws.readyState === 1) ws.send(JSON.stringify(obj)); }
 function nickOf(slot) { return slot === 0 ? 'Host' : 'Player ' + (slot + 1); }
 
