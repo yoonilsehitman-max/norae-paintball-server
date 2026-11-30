@@ -38,10 +38,18 @@ const rooms = new Map();               // code -> room
 const sockets = new Set();              // 모든 접속 소켓(로비 푸시용)
 const CONTROL = new Set(['create', 'join', 'team', 'list', 'leave', 'go', 'next']);
 
-// 열린(시작 전) 방 목록 → 코드 없이 클릭 입장용
+// 방 목록 → 시작된 방도 계속 보이게(늦게 와도 입장 가능), playing 표시
 function openRooms() {
-  return [...rooms.values()].filter(r => !r.started)
-    .map(r => ({ code: r.code, n: r.order.length }));
+  return [...rooms.values()].map(r => ({ code: r.code, n: r.order.length, playing: !!r.started }));
+}
+// 진행 중 경기에 늦게 온 사람 합류 → 전원 같은 roster/seed로 재동기화
+function resync(room) {
+  if (!room.started || !room.go) return;
+  assignTeams(room);
+  const players = room.order.map(w => room.players.get(w)).filter(Boolean)
+    .sort((a, b) => a.slot - b.slot).map(q => ({ slot: q.slot, team: q.team, nick: q.nick }));
+  const msg = { op: 'go', mins: room.go.mins, lv: room.go.lv, fill: room.go.fill, bots: room.go.bots, map: room.go.map, seed: room.seed, players };
+  for (const w of room.order) send(w, msg);
 }
 function pushLobby() {
   const msg = JSON.stringify({ op: 'rooms', rooms: openRooms() });
@@ -111,10 +119,10 @@ function onCreate(ws, m) {
 function onJoin(ws, m) {
   const room = rooms.get(String(m.code || '').toUpperCase());
   if (!room) return send(ws, { op: 'joinfail', msg: 'Room not found' });
-  if (room.started) return send(ws, { op: 'joinfail', msg: 'Match already started' });
   if (ws.room) onLeave(ws);
   addPlayer(ws, room, m.want);
   sendRoster(room);
+  if (room.started) resync(room);   // 진행 중이면 늦게 온 사람 포함해 전원 합류
 }
 function onTeam(ws, m) {
   const room = ws.room; if (!room || room.started) return;
@@ -130,12 +138,13 @@ function onGo(ws, m, isNext) {
   const p = room.players.get(ws); if (!p || p.slot !== 0) return;   // 방장만 시작
   assignTeams(room);
   room.started = true;
-  const seed = (Math.random() * 2147483647) | 0;
+  room.go = { mins: m.mins, lv: m.lv, fill: m.fill, bots: m.bots, map: m.map };   // 재동기화용 저장
+  room.seed = (Math.random() * 2147483647) | 0;
   const players = room.order.map(w => room.players.get(w)).filter(Boolean)
     .sort((a, b) => a.slot - b.slot).map(q => ({ slot: q.slot, team: q.team, nick: q.nick }));
-  const msg = { op: isNext ? 'next' : 'go', mins: m.mins, lv: m.lv, fill: m.fill, bots: m.bots, map: m.map, seed, players };
+  const msg = { op: isNext ? 'next' : 'go', mins: m.mins, lv: m.lv, fill: m.fill, bots: m.bots, map: m.map, seed: room.seed, players };
   for (const w of room.order) send(w, msg);
-  pushLobby();   // 시작된 방은 목록에서 빠짐
+  pushLobby();   // 방은 목록에 계속 보임(playing 표시)
 }
 function onRelay(ws, m) {
   const room = ws.room; if (!room) return;
