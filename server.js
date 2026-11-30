@@ -35,7 +35,18 @@ const server = http.createServer((req, res) => {
 const wss = new WebSocketServer({ server });
 
 const rooms = new Map();               // code -> room
+const sockets = new Set();              // 모든 접속 소켓(로비 푸시용)
 const CONTROL = new Set(['create', 'join', 'team', 'list', 'leave', 'go', 'next']);
+
+// 열린(시작 전) 방 목록 → 코드 없이 클릭 입장용
+function openRooms() {
+  return [...rooms.values()].filter(r => !r.started)
+    .map(r => ({ code: r.code, n: r.order.length }));
+}
+function pushLobby() {
+  const msg = JSON.stringify({ op: 'rooms', rooms: openRooms() });
+  for (const ws of sockets) if (!ws.room && ws.readyState === 1) ws.send(msg);
+}
 
 function code4() { let c; do { c = String(1000 + Math.floor(Math.random() * 9000)); } while (rooms.has(c)); return c; }  // 게임 입력칸이 4자리 숫자
 function send(ws, obj) { if (ws && ws.readyState === 1) ws.send(JSON.stringify(obj)); }
@@ -60,10 +71,13 @@ function sendRoster(room) {
     const me = room.players.get(ws); if (!me) continue;
     send(ws, { op: 'roster', code: room.code, you: me.slot, players: arr });
   }
+  pushLobby();
 }
 
 wss.on('connection', (ws) => {
   ws.room = null;
+  sockets.add(ws);
+  send(ws, { op: 'rooms', rooms: openRooms() });   // 접속 즉시 방 목록
   ws.on('message', (raw) => {
     let m; try { m = JSON.parse(raw); } catch { return; }
     if (!m || !m.op) return;
@@ -78,7 +92,7 @@ wss.on('connection', (ws) => {
       default:       return onRelay(ws, m);
     }
   });
-  ws.on('close', () => onLeave(ws));
+  ws.on('close', () => { sockets.delete(ws); onLeave(ws); });
 });
 
 function addPlayer(ws, room, want) {
@@ -109,8 +123,7 @@ function onTeam(ws, m) {
   sendRoster(room);
 }
 function onList(ws) {
-  // 간단 응답(데모): 공개 방 목록 대신 안내만. 게임은 코드로 입장.
-  send(ws, { op: 'note', msg: '' });
+  send(ws, { op: 'rooms', rooms: openRooms() });   // 열린 방 목록 응답
 }
 function onGo(ws, m, isNext) {
   const room = ws.room; if (!room) return;
@@ -122,6 +135,7 @@ function onGo(ws, m, isNext) {
     .sort((a, b) => a.slot - b.slot).map(q => ({ slot: q.slot, team: q.team, nick: q.nick }));
   const msg = { op: isNext ? 'next' : 'go', mins: m.mins, lv: m.lv, fill: m.fill, bots: m.bots, map: m.map, seed, players };
   for (const w of room.order) send(w, msg);
+  pushLobby();   // 시작된 방은 목록에서 빠짐
 }
 function onRelay(ws, m) {
   const room = ws.room; if (!room) return;
